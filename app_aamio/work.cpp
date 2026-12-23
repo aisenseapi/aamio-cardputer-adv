@@ -1,7 +1,9 @@
 #include "work.h"
+#include "device_store.h"
 #include "cast.h"
 #include "proof.h"
 #include "inbox.h"
+#include "live_request.h"
 #include "sound.h"
 #include "engine/aamio_engine.h"
 #include <hal.h>
@@ -49,6 +51,24 @@ bool clockReady() {
 
 void run(Work& w) {
     Result& r = w.result;
+    if (w.job==Job::Create || w.job==Job::Unlock || w.job==Job::ChangeLock || w.job==Job::ReplaceIdentity ||
+        w.job==Job::NoLock || w.job==Job::EnableLock || w.job==Job::DisableLock) {
+        progress("Checking local lock");
+        if (!cancelled()) {
+            if (w.job==Job::ChangeLock)
+                r.ok=(device::unlocked() || device::unlock(w.input,false)) &&
+                     !cancelled() && device::change(w.input,w.password);
+            else if (w.job==Job::NoLock) r.ok=device::openOff(true);
+            else if (w.job==Job::EnableLock) r.ok=device::enable(w.password);
+            else if (w.job==Job::DisableLock)
+                r.ok=(device::unlocked() || device::unlock(w.password,false)) &&
+                     !cancelled() && device::disable(w.password);
+            else if (w.job==Job::ReplaceIdentity) r.ok=device::replace(w.password,w.mode==1);
+            else r.ok=device::unlock(w.password,w.job==Job::Create);
+        }
+        sodium_memzero(w.input,sizeof w.input);
+        return;
+    }
     if (w.job == Job::CastText || w.job == Job::CastContact) {
         uint8_t card[inbox::packetSize]{};
         const uint8_t* data = reinterpret_cast<const uint8_t*>(w.input);
@@ -154,6 +174,8 @@ void run(Work& w) {
         note(r,"Wi-Fi ready","Connected. Review your draft before sending.",true);
         return;
     }
+    if (w.job==Job::Read && !w.mode && !cancelled() && inbox::readAlert(r)) return;
+    adv::LiveRequestScope alerts(w.job==Job::Poll && w.mode==1);
     if (!online()) {
         note(r,"Wi-Fi needed","Choose Wi-Fi to connect. Your draft is still here.");
         return;
@@ -169,9 +191,12 @@ void run(Work& w) {
         case Job::Check: checkProof(w.input, r); break;
         case Job::Saved: checkSavedProof(r); break;
         case Job::Anchor: anchorProof(w.input, r); break;
+        case Job::Poll: w.mode==1 ? inbox::live(r) : inbox::poll(r); break;
+        case Job::Hello: inbox::answer(w.input,r); break;
+        case Job::Pair: inbox::pairStep(w.input,w.password,r); break;
         case Job::Open: inbox::open(r); break;
-        case Job::Read: inbox::receive(r); break;
-        case Job::Send: inbox::send(w.password,w.input,r); break;
+        case Job::Read: w.mode==1 ? inbox::receivePair(r) : inbox::receive(r); break;
+        case Job::Send: inbox::send(w.password,w.input,r,w.mode); break;
         default: note(r,"No action","Return to the menu."); break;
     }
 }

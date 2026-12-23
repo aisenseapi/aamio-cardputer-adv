@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <cstdint>
 
 namespace adv {
 struct Result {
@@ -9,6 +10,7 @@ struct Result {
     char proofId[27] = {};
     bool proofPending = false;
     bool textChanged = false;
+    uint32_t cardUntil = 0;  // Verified CZ01 only, never a typed address.
 };
 struct Response {
     int status = 0;

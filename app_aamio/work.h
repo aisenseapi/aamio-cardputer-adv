@@ -5,7 +5,7 @@
 namespace adv {
 enum class Job { None, Scan, Connect, Ask, Board, Check, Saved, Anchor, Local, Silent,
                  Play, Listen, Open, Read, Send, PlayContact, HearContact, JoinSaved,
-                 CastText, CastContact };
+                 CastText, CastContact, Create, Unlock, Poll, Hello, Pair, ChangeLock, ReplaceIdentity, NoLock, EnableLock, DisableLock };
 struct Access {
     char names[7][33] = {};
     unsigned count = 0;

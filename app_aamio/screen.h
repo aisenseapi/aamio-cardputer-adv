@@ -8,6 +8,8 @@ void row(int line, const char* text, bool highlight = false);
 void small(int x, int y, const char* text, uint32_t color = muted);
 void label(int x, int y, const char* text, uint32_t color = light);
 int lines(const char* text, int skip = 0, int count = 4, int first = 0, bool paint = true);
-void qr(const char* text, const char* title);
+void releaseQr();
+void qr(const char* text, const char* title, const char* status = nullptr, bool details = false);
+bool zeroQr(const uint8_t* publicKey);
 void saver(uint32_t tick, const char* topic, const char* tip);
 }  // namespace screen

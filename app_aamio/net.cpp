@@ -1,4 +1,5 @@
 #include "services.h"
+#include "live_request.h"
 #include "proof.h"
 #include <algorithm>
 #include <cstring>
@@ -8,6 +9,9 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_timer.h"
+#ifdef ESP_PLATFORM
+#include "esp_log.h"
+#endif
 
 namespace adv {
 namespace {
@@ -34,6 +38,35 @@ esp_err_t header(esp_http_client_event_t* e)
         static_cast<Response*>(e->user_data)->location = e->header_value;
     return ESP_OK;
 }
+#if defined(ESP_PLATFORM) || defined(ADV_LIVE_HTTP_TEST)
+struct LiveBody {
+    std::string data;
+    bool invalid = false;
+    bool complete = false;
+};
+esp_err_t receiveLive(esp_http_client_event_t* e)
+{
+    auto& live = *static_cast<LiveBody*>(e->user_data);
+    if (e->event_id == HTTP_EVENT_HEADERS_SENT) {
+        // Keep the original TLS deadline. Yield often during a long poll,
+        // so the worker can hand control back to a foreground action.
+        if (esp_http_client_set_timeout_ms(e->client, 240) != ESP_OK) live.invalid = true;
+    } else if (e->event_id == HTTP_EVENT_ON_DATA && !live.invalid && e->data_len) {
+        const size_t n = static_cast<size_t>(e->data_len);
+        auto& data = live.data;
+        if (!e->data || n > limitDefault - data.size() || memchr(e->data, 0, n) ||
+            (data.capacity() < data.size() + n &&
+             heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 2 * (data.size() + n) + 1024)) {
+            live.invalid = true;
+        } else {
+            data.append(static_cast<const char*>(e->data), n);
+        }
+    } else if (e->event_id == HTTP_EVENT_ON_FINISH) {
+        live.complete = esp_http_client_is_complete_data_received(e->client);
+    }
+    return ESP_OK;
+}
+#endif
 struct Client {
     esp_http_client_handle_t h;
     ~Client() { if (h) esp_http_client_cleanup(h); }
@@ -64,9 +97,23 @@ bool request(const char* method, const char* url, const char* body, Response& ou
     else if (!strcmp(method, "PUT")) config.method = HTTP_METHOD_PUT;
     else if (!strcmp(method, "GET")) config.method = HTTP_METHOD_GET;
     else return false;
+#if defined(ESP_PLATFORM) || defined(ADV_LIVE_HTTP_TEST)
+    LiveBody live;
+    if (liveRequest) {
+        if (config.method != HTTP_METHOD_POST && config.method != HTTP_METHOD_GET) return false;
+        config.is_async = true;
+        config.event_handler = receiveLive;
+        config.user_data = &live;
+    }
+#endif
     Client client{esp_http_client_init(&config)};
     auto h = client.h;
     if (!h) return false;
+    const int bytes = body ? strnlen(body, limitDefault + 1) : 0;
+    if (bytes > static_cast<int>(limitDefault)) return false;
+#if defined(ESP_PLATFORM) || defined(ADV_LIVE_HTTP_TEST)
+    if (liveRequest && body && esp_http_client_set_post_field(h, body, bytes) != ESP_OK) return false;
+#endif
     auto set = [h](const char* key, const char* value) {
         if (!key && !value) return true;
         return key && value && !strpbrk(key, " \t:\r\n") && !strpbrk(value, "\r\n")
@@ -75,10 +122,38 @@ bool request(const char* method, const char* url, const char* body, Response& ou
     if (!set("Accept", "application/json") || !set("Connection", "close")
         || (body && !set("Content-Type", "application/json"))
         || !set(n1,v1) || !set(n2,v2) || !set(n3,v3)) return false;
-    const int bytes = body ? strlen(body) : 0;
     const auto deadline = esp_timer_get_time() + (int64_t)config.timeout_ms * 1000;
     auto expired = [deadline] { return cancelled() || esp_timer_get_time() >= deadline; };
-    if (bytes > 12288 || cancelled() || esp_http_client_open(h, bytes) != ESP_OK) return false;
+#if defined(ESP_PLATFORM) || defined(ADV_LIVE_HTTP_TEST)
+    if (liveRequest) {
+#ifdef ESP_PLATFORM
+        // IDF 5.4 logs each expected EAGAIN before headers as a warning.
+        // Limit the HTTP client tag to errors for this long poll only.
+        struct PollLog {
+            esp_log_level_t saved = esp_log_level_get("HTTP_CLIENT");
+            PollLog() { if (saved > ESP_LOG_ERROR) esp_log_level_set("HTTP_CLIENT", ESP_LOG_ERROR); }
+            ~PollLog() { if (saved > ESP_LOG_ERROR) esp_log_level_set("HTTP_CLIENT", saved); }
+        } log;
+#endif
+        while (!expired()) {
+            const esp_err_t step = esp_http_client_perform(h);
+            if (expired() || live.invalid) return false;
+            if (step == ESP_ERR_HTTP_EAGAIN) {
+                if (!waitMs(20)) return false;
+                continue;
+            }
+            if (step != ESP_OK) return false;
+            const int status = esp_http_client_get_status_code(h);
+            if (status < 100 || (status >= 300 && status < 400)) return false;
+            if (!live.complete && status != 204 && status != 205) return false;
+            out.status = status;
+            out.body.swap(live.data);
+            return true;
+        }
+        return false;
+    }
+#endif
+    if (cancelled() || esp_http_client_open(h, bytes) != ESP_OK) return false;
     if (expired() || (bytes && esp_http_client_write(h, body, bytes) != bytes) || expired()) return false;
     auto length = esp_http_client_fetch_headers(h);
     if (expired()) return false;

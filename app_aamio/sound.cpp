@@ -194,6 +194,8 @@ const char* listenOnce(earshot::Mode mode, bool contact, Result& out)
         if (packet.len != inbox::packetSize ||
             !inbox::parsePacket(packet.data, packet.len, out.text))
             return "Contact not accepted. Check both clocks and play a fresh card from the other device.";
+        out.cardUntil = (uint32_t(packet.data[4]) << 24) | (uint32_t(packet.data[5]) << 16) |
+                        (uint32_t(packet.data[6]) << 8) | uint32_t(packet.data[7]);
     } else {
         if (packet.len <= 0 || !printable(packet.data, packet.len))
             return "Expected plain text. Use Listen for contact for a signed card.";

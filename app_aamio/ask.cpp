@@ -4,11 +4,14 @@
  */
 #include "services.h"
 #include "inbox.h"
+#include "device_store.h"
+#include "adv_pair.h"
 
 #include <cJSON.h>
 #include <sodium.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -191,9 +194,10 @@ struct Session {
         return true;
     }
 
-    bool start(const char* target) {
+    bool start(const char* target, const Byte* seed=nullptr) {
         Byte pk[crypto_sign_PUBLICKEYBYTES], id[16];
-        if (sodium_init() < 0 || (target && !setPeer(target)) || crypto_sign_keypair(pk, signing) != 0 ||
+        if (sodium_init() < 0 || (target && !setPeer(target)) ||
+            (seed ? crypto_sign_seed_keypair(pk,signing,seed) : crypto_sign_keypair(pk, signing)) != 0 ||
             crypto_sign_ed25519_sk_to_curve25519(boxKey, signing) != 0) return false;
         publicKey = b64(pk, sizeof(pk));
         ownPrefix = prefix(pk);
@@ -213,12 +217,18 @@ struct Session {
         return b64(signature, sizeof(signature));
     }
 
-    string seal(const char* message, bool isAsk = true, const char* replyHash = nullptr) const {
+    string seal(const char* message, bool isAsk = true, const char* replyHash = nullptr,
+                const char* post = nullptr, const char* step = nullptr) const {
         string text = quote(message);
         if (text.empty()) return {};
         string clear = "{\"text\":" + text + ",\"reply_to\":\"" + inbox + "\"";
         sodium_memzero(&text[0], text.size());
         if (isAsk) clear += ",\"data\":{\"ollama\":{\"v\":1,\"kind\":\"ask\",\"id\":\"" + questionId + "\"}}";
+        else if (post || step) {
+            clear += ",\"from\":\"" + ownPrefix + "\"";
+            if (post) clear += ",\"post\":" + quote(post);
+            if (step) clear += string(",\"data\":{\"aamio_pair\":") + step + "}";
+        }
         else if (replyHash) clear += string(",\"re\":\"") + replyHash + "\"";
         clear += "}";
         Byte nonce[crypto_box_NONCEBYTES];
@@ -307,7 +317,14 @@ bool workFor(const Session& session, int bits, const string& body, string& work)
     return false;
 }
 
-bool publish(Session& session, const string& body, int bits, Response& reply, bool direct = false) {
+bool cardLive(uint32_t until) {
+    if (!until) return true;
+    const auto now=std::time(nullptr);
+    return now>=1704067200 && now<until && until-now<=720;
+}
+
+bool publish(Session& session, const string& body, int bits, Response& reply, bool direct = false,
+             uint32_t cardUntil = 0) {
     const bool poke = session.door.empty();
     const string name = poke ? session.publicKey : session.door;
     string signature = session.sign((poke ? "aamio-board-v1\n" : "aamio-v1\n") + name + "\n" + digest(body.c_str()));
@@ -315,6 +332,8 @@ bool publish(Session& session, const string& body, int bits, Response& reply, bo
     if (signature.empty() || !workFor(session, bits, body, work)) return false;
     const string url = poke ? boardHost : host + session.door;
     progress(poke ? "Posting contact" : direct ? "Sending sealed text" : "Sending question");
+    // The contact can expire while fetching the gate or computing work.
+    if (!cardLive(cardUntil) || Clock::now()>=session.deadline || cancelled()) return false;
     // One POST only. Even a lost response can mean it arrived.
     if (!request("POST", url.c_str(), body.c_str(), reply, 14000, "X-Key", session.publicKey.c_str(),
                  "X-Sig", signature.c_str(), bits ? "X-Work" : nullptr, bits ? work.c_str() : nullptr))
@@ -643,16 +662,84 @@ namespace inbox {
 namespace {
 // This identity never participates in an Ask or a public board post. The
 // reader is a secret capability. Only the write address and public key leave
-// the app in a contact. Closing forgets this identity without deleting mail.
+// the app in a contact. The reader stays ephemeral even for a saved device.
 struct Mail : Session {
     Clock::time_point expiry{};
+    int64_t utcExpiry=0;
     Clock::time_point tentative{};
     string lastSender, replyHash;
+    bool pairingFrame=false;
+    // Deduplicate replays of recently accepted sealed envelopes as well as
+    // repeated sequence numbers. A fresh encryption always has a new nonce.
+    char recent[8][65]{};
+    unsigned nextRecent=0;
 };
 std::unique_ptr<Mail> mail;
+uint32_t activeGeneration=0;
+constexpr unsigned alertCapacity=4;
+struct Alert {
+    uint32_t generation;
+    char text[sizeof(Result::text)], detail[32], route[contactSize], hash[65];
+    bool changed;
+    ~Alert() { sodium_memzero(this,sizeof(*this)); }
+};
+// The worker owns the queue until complete() returns. Only the counter
+// crosses to a live UI. Allocate entries on demand, outside the worker stack.
+std::unique_ptr<Alert> alerts[alertCapacity];
+unsigned firstAlert=0;
+std::atomic<unsigned> alertCount{0};
+void clearAlerts() {
+    for (auto& item:alerts) item.reset();
+    firstAlert=0;
+    alertCount.store(0);
+}
+pair::State pairingState;
+string pairedRoute, pairedPost;
+constexpr unsigned maxPending=4;
+struct Queue { Invite items[maxPending]{}; unsigned count=0; };
+Queue incoming, staged;
+// This position belongs to one unlocked public key, only for this run.
+// The worker stages it. The UI commits it together with the invitations.
+uint64_t boardAfter=0, stagedAfter=0;
+char boardKey[44]{};
+struct Seen { char id[65]; int until; };
+Seen seen[16]{};
+unsigned rotateSeen=0;
+void resetBoard() {
+    boardAfter=stagedAfter=0;
+    boardKey[0]=0;
+    incoming={}; staged={};
+    sodium_memzero(seen,sizeof seen); rotateSeen=0;
+}
+void resetPair() {
+    if (mail) mail->pairingFrame=false;
+    pairingState.reset();
+    pairedRoute.clear();
+    pairedPost.clear();
+}
+void pairResult(Result& out) {
+    const char* status=pairingState.status();
+    if (pairingState.agreed()) {
+        if (pairedRoute.size()!=64 || !device::add(pairedRoute.c_str()+21)) {
+            fail(out,"Contact not saved","Check space and retry Save in Pokes.");
+            return;
+        }
+        resetPair();
+        out.ok=true;
+        display(out.detail,sizeof out.detail,"Paired");
+        display(out.text,sizeof out.text,"Both sides confirmed. Full public key stored. Future pokes use this key.");
+        return;
+    }
+    out.ok=!same(status,"over");
+    display(out.detail,sizeof out.detail,"PC pairing");
+    display(out.text,sizeof out.text,same(status,"asked")?"PC wants to pair. P > Pair to continue.":
+            same(status,"code")?"Compare six digits on both devices. P > Pair to enter the PC code.":
+            same(status,"over")?"Pairing ended. No contact saved.":"Check inbox for the next step.");
+}
 
 bool ready() {
-    return mail && Clock::now() < mail->expiry;
+    const auto now=std::time(nullptr);
+    return mail && now>=1704067200 && now<mail->utcExpiry && Clock::now()<mail->expiry;
 }
 
 bool address(const char* value) {
@@ -670,10 +757,31 @@ void showContact(Result& out) {
 }
 
 void closed(Result& out) {
-    fail(out, "Open inbox", "Open your inbox on Wi-Fi. It lasts up to an hour. Closing aamio forgets your keys.");
+    fail(out, "Open inbox", "Open your inbox on Wi-Fi. It lasts up to an hour. Keep aamio open for replies.");
 }
 
-bool confirmExisting(const Mail& s) {
+// Both the 201 summary and an authenticated /after/0 include these fields.
+// Never infer the lease from our requested TTL. A 409 may recover a lost
+// reply but cannot prolong the original attempt, even after a clock change.
+bool applyLease(Mail& s, const cJSON* data, Clock::time_point started, bool recovery) {
+    const int64_t now=std::time(nullptr);
+    const int created=number(data,"created_at"), expires=number(data,"expire_at");
+    if (s.inbox!=str(data,"w") || now<1704067200 || created<1704067200 || created>now+5 ||
+        expires<=created || expires<=now || expires-created>3600) return false;
+    if (!recovery && number(data,"ttl")!=expires-created) return false;
+    auto until=std::min(started+std::chrono::seconds(expires-created),
+                        Clock::now()+std::chrono::seconds(expires-now));
+    if (recovery) {
+        until=std::min(until,s.tentative);
+        if (s.utcExpiry && expires>s.utcExpiry) return false;
+    }
+    if (until<=Clock::now()) return false;
+    s.tentative=s.expiry=until;
+    s.utcExpiry=expires;
+    return true;
+}
+
+bool confirmExisting(Mail& s, Clock::time_point started) {
     if (Clock::now() >= s.tentative) return false;
     Response r;
     if (!request("GET", (host + s.inbox + "/gate").c_str(), nullptr, r) || r.status != 200) return false;
@@ -684,7 +792,8 @@ bool confirmExisting(const Mail& s) {
     if (!request("GET", (host + s.inbox + "/after/0").c_str(), nullptr, r, 14000,
                  "X-Read", s.readKey, "X-Limit", "1", "X-Max-Bytes", "5600") || r.status != 200) return false;
     auto page = consume(r);
-    return !cJSON_IsFalse(field(page.get(), "exists")) && cJSON_IsArray(field(page.get(), "messages"));
+    return cJSON_IsTrue(field(page.get(), "exists")) && cJSON_IsArray(field(page.get(), "messages")) &&
+           applyLease(s,page.get(),started,true);
 }
 
 constexpr char czPrefix[] = "aamio:cz-contact/1";
@@ -694,8 +803,18 @@ string contactInput(const Byte* data) {
 }
 }  // namespace
 
-void close() {
+void useDevice() {
+    if (!device::unlocked() || !mail || mail->publicKey==device::key()) return;
+    clearAlerts();
     mail.reset();
+    resetPair();
+}
+void close() {
+    clearAlerts();
+    mail.reset();
+    resetPair();
+    resetBoard();
+    device::lock();
 }
 
 bool valid(const char* value) {
@@ -711,6 +830,14 @@ bool contact(char* out) {
     return std::snprintf(out, contactSize, "%s %s", mail->inbox.c_str(), mail->publicKey.c_str()) == 64;
 }
 
+uint32_t generation() { return ready()?activeGeneration:0; }
+unsigned secondsLeft() {
+    if (!ready()) return 0;
+    const auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(mail->expiry-Clock::now()).count();
+    const int64_t left=std::min<int64_t>((ms+999)/1000,mail->utcExpiry-std::time(nullptr));
+    return left>0 && left<=3600 ? unsigned(left) : 0;
+}
+
 bool sender(char* out) {
     if (!out) return false;
     out[0] = 0;
@@ -721,9 +848,19 @@ bool sender(char* out) {
 
 void open(Result& out) {
     if (ready()) { showContact(out); return; }
-    if (!mail) {
+    if (std::time(nullptr)<1704067200) {
+        fail(out, "Clock not set", "Connect Wi-Fi and check the clock before opening an inbox.");
+        return;
+    }
+    if (!device::unlocked() && device::storage()!=device::Storage::Empty) {
+        fail(out,"Device locked","Press P and unlock your identity before opening Messages.");
+        return;
+    }
+    if (!mail || (device::unlocked() && mail->publicKey!=device::key())) {
+        clearAlerts();
+        resetPair();
         mail.reset(new (std::nothrow) Mail);
-        if (!mail || !mail->start(nullptr)) {
+        if (!mail || !mail->start(nullptr,device::seed())) {
             close();
             fail(out, "No inbox key", "Close other apps and try again.");
             return;
@@ -734,7 +871,7 @@ void open(Result& out) {
     const char* settings = "{\"ttl\":3600,\"allow\":[\"*\"],\"gate\":{\"require\":{\"pow\":{\"bits\":16},\"per_key\":50}}}";
     auto start = Clock::now();
     // A retry after a lost PUT must never extend the local lifetime.
-    if (s.tentative <= start) s.tentative = start + std::chrono::hours(1);
+    if (s.tentative==Clock::time_point{}) s.tentative = start + std::chrono::hours(1);
     Response r;
     if (!request("PUT", (host + s.inbox).c_str(), settings, r, 14000, "X-Read", s.readKey)) {
         fail(out, "Inbox unavailable", "Check Wi-Fi and open your inbox again.");
@@ -742,22 +879,29 @@ void open(Result& out) {
     }
     if (r.status == 201) {
         auto data = consume(r);
-        int created = number(data.get(), "created_at"), expires = number(data.get(), "expire_at");
-        int ttl = created > 0 && expires > created ? std::min(3600, expires-created) : 3600;
-        s.expiry = start + std::chrono::seconds(ttl);
-    } else if (r.status == 409 && confirmExisting(s)) {
-        s.expiry = s.tentative;
-    } else {
+        if (!applyLease(s,data.get(),start,false)) {
+            fail(out,"Inbox unconfirmed","Check device time and inbox expiry. No contact was shared.");
+            return;
+        }
+    } else if (r.status!=409 || !confirmExisting(s,start)) {
         fail(out, "Inbox unavailable", "Wait a moment and open again. No messages were deleted.");
         return;
     }
+    if (!++activeGeneration) ++activeGeneration;
+    resetPair();
     s.cursor = 0;
+    sodium_memzero(s.recent,sizeof s.recent);
+    s.nextRecent=0;
     s.lastSender.clear();
     s.replyHash.clear();
     showContact(out);
 }
 
-void send(const char* to, const char* text, Result& out) {
+static void deliver(const char* to,const char* text,Result& out,const char* post,const char* step,
+                    uint32_t cardUntil=0) {
+    if (!cardLive(cardUntil)) {
+        fail(out,"Card expired","Ask for a new contact. Nothing sent."); return;
+    }
     if (!ready()) { closed(out); return; }
     auto& s = *mail;
     if (!valid(to) || self(to) || !s.setPeer(to+21)) {
@@ -783,9 +927,9 @@ void send(const char* to, const char* text, Result& out) {
         return;
     }
     progress("Sealing message");
-    string sealed = s.seal(text, false, s.lastSender == to ? s.replyHash.c_str() : nullptr);
+    string sealed = s.seal(text, false, s.lastSender == to ? s.replyHash.c_str() : nullptr, post, step);
     s.deadline = std::min(Clock::now() + std::chrono::seconds(60), s.expiry);
-    if (sealed.empty() || !publish(s, sealed, bits, r, true)) {
+    if (!ready() || sealed.empty() || !publish(s, sealed, bits, r, true, cardUntil)) {
         fail(out, "Not sent", "Check your inbox and try again later.");
     } else if (r.status == 200 || r.status == 201) {
         out.ok = true;
@@ -798,13 +942,52 @@ void send(const char* to, const char* text, Result& out) {
     }
 }
 
-void receive(Result& out) {
+void send(const char* to,const char* text,Result& out,uint32_t cardUntil) {
+    deliver(to,text,out,nullptr,nullptr,cardUntil);
+}
+
+unsigned unread() { return alertCount.load(); }
+
+bool pairPending() {
+    return ready() && mail->pairingFrame && same(pairingState.status(),"waiting");
+}
+
+bool readAlert(Result& out) {
+    const unsigned n=unread();
+    if (!n) return false;
+    auto& entry=alerts[firstAlert];
+    out={};
+    out.ok=true;
+    out.textChanged=entry->changed;
+    std::memcpy(out.text,entry->text,sizeof out.text);
+    std::memcpy(out.detail,entry->detail,sizeof entry->detail);
+    // Expiry does not hide an already authenticated message. A stale message
+    // cannot provide a reply route in a newly opened mailbox.
+    if (mail) {
+        const bool current=ready() && entry->generation==activeGeneration;
+        mail->lastSender=current ? entry->route : "";
+        mail->replyHash=current ? entry->hash : "";
+    }
+    entry.reset();
+    firstAlert=(firstAlert+1)%alertCapacity;
+    alertCount.store(n-1);
+    return true;
+}
+
+namespace {
+enum class ReadMode { Check, Pair, Background };
+
+void readPage(Result& out,ReadMode mode,bool wait=false) {
+    const bool background=mode==ReadMode::Background;
+    if (cancelled()) return;
     if (!ready()) { closed(out); return; }
     auto& s = *mail;
     progress("Checking inbox");
     Response r;
     string url = host + s.inbox + "/after/" + std::to_string(s.cursor);
-    if (!request("GET", url.c_str(), nullptr, r, 14000, "X-Read", s.readKey, "X-Limit", "1", "X-Max-Bytes", "5600")) {
+    if (wait) url+="/wait/20";
+    if (!request("GET", url.c_str(), nullptr, r, background ? (wait ? 26500 : 9500) : 14000,
+                 "X-Read", s.readKey, "X-Limit", "1", "X-Max-Bytes", "5600")) {
         fail(out, "Inbox unavailable", "Check Wi-Fi and try again.");
         return;
     }
@@ -812,6 +995,7 @@ void receive(Result& out) {
     if (cancelled()) return;
     if (r.status == 404 || r.status == 410 || cJSON_IsFalse(field(page.get(), "exists"))) {
         s.expiry = {};
+        s.utcExpiry = 0;
         s.tentative = {};
         closed(out);
         return;
@@ -821,6 +1005,7 @@ void receive(Result& out) {
         fail(out, "Inbox unavailable", "Wait a moment and check again.");
         return;
     }
+    if (!ready()) { closed(out); return; }
     const auto* row = rows->child;
     if (!row) {
         int large = number(page.get(), "too_large");
@@ -842,6 +1027,27 @@ void receive(Result& out) {
     if (cancelled()) return;
     const char* key = str(row, "from");
     auto clear = (s.publicKey != key && s.setPeer(key)) ? s.open(row) : parse(nullptr);
+    const cJSON* data=field(clear.get(),"data");
+    if (cJSON_IsObject(data) && cJSON_GetObjectItemCaseSensitive(data,"aamio_pair")) {
+        if (cancelled()) return;
+        const auto* msg=field(data,"aamio_pair");
+        const bool expected=pairedRoute.size()==64 && same(key,pairedRoute.c_str()+21) &&
+                            pairedPost==str(msg,"id");
+        if (background && expected) {
+            // Leave the actual frame and state for an explicit Check. A copy
+            // lets us ignore malformed steps without ever accepting a pairing.
+            auto probe=pairingState;
+            if (probe.take(msg)) { s.pairingFrame=true; return; }
+        }
+        s.cursor=seq;
+        s.pairingFrame=false;
+        if (background || !expected || !pairingState.take(msg)) {
+            fail(out,"Pair step skipped","Unexpected, expired or invalid pairing step.");
+            return;
+        }
+        pairResult(out);
+        return;
+    }
     const char* text = str(clear.get(), "text");
     if (!hasText(text)) {
         if (cancelled()) return;
@@ -849,31 +1055,279 @@ void receive(Result& out) {
         fail(out, "Skipped message", "Only signed, sealed text is shown. Check again for the next message.");
         return;
     }
-    const char* addr = str(clear.get(), "reply_to");
-    // Keep the reply target tied to the last message shown, including when
-    // an empty poll, skipped item or failed request follows a successful read.
-    if (cancelled()) return;
-    s.cursor = seq;
-    if (address(addr) && s.inbox != addr) {
-        s.lastSender = string(addr) + " " + key;
-        s.replyHash = str(row, "sha256");
-    } else {
-        s.lastSender.clear();
-        s.replyHash.clear();
+    const char* hash=str(row,"sha256");
+    for (const auto& done:s.recent) {
+        if (same(hash,done)) {
+            if (!cancelled()) s.cursor=seq;
+            fail(out,"Inbox unchanged","Already received this message.");
+            return;
+        }
     }
-    out.ok = true;
-    std::snprintf(out.detail, sizeof(out.detail), "%s %s",
-                  std::strlen(text) < sizeof(out.text) ? "Sealed" : "Shortened", prefix(s.partner).c_str());
-    display(out.text, sizeof(out.text), text);
-    out.textChanged = std::strcmp(out.text, text) != 0;
+    const char* addr=str(clear.get(),"reply_to");
+    const bool reply=address(addr) && s.inbox!=addr;
+    const auto label=prefix(s.partner);
+    std::unique_ptr<Alert> entry;
+    if (mode!=ReadMode::Check) {
+        if (unread()<alertCapacity) entry.reset(new (std::nothrow) Alert{});
+        if (!entry) {
+            fail(out,"Read messages first","Open Messages to make room. Then check again.");
+            return;
+        }
+    }
+    // No early exits between accepting an item and advancing the cursor.
+    // A later cancellation still leaves the accepted message in the queue.
+    if (cancelled()) return;
+    char* output=entry ? entry->text : out.text;
+    display(output,sizeof out.text,text);
+    const bool changed=std::strcmp(output,text)!=0;
+    std::snprintf(entry ? entry->detail : out.detail,sizeof(Alert::detail),"%s %s",
+                  std::strlen(text)<sizeof(out.text) ? "Sealed" : "Shortened",label.c_str());
+    if (entry) {
+        const unsigned count=unread();
+        entry->generation=activeGeneration;
+        entry->changed=changed;
+        if (reply) {
+            std::snprintf(entry->route,contactSize,"%s %s",addr,key);
+            std::memcpy(entry->hash,hash,sizeof entry->hash);
+        }
+        alerts[(firstAlert+count)%alertCapacity]=std::move(entry);
+        alertCount.store(count+1);
+        if (mode==ReadMode::Pair)
+            fail(out,"New message","Open Messages to read it. Check pairing again for the next step.");
+    } else {
+        s.lastSender=reply ? string(addr)+" "+key : "";
+        s.replyHash=reply ? hash : "";
+        out.ok=true;
+        out.textChanged=changed;
+    }
+    std::memcpy(s.recent[s.nextRecent++%8],hash,65);
+    s.cursor=seq;
+}
+} // namespace
+
+void receive(Result& out) {
+    if (!cancelled() && !readAlert(out)) readPage(out,ReadMode::Check);
+}
+void receivePair(Result& out) { readPage(out,ReadMode::Pair); }
+
+
+// The public board authenticates post authors. It returns fields rather than
+// the original signed body. Bind subsequent actions to the complete key and w.
+namespace {
+bool invite(const cJSON* post,Invite& v) {
+    if (!device::unlocked() || !cJSON_IsObject(post) ||
+        cJSON_GetObjectItemCaseSensitive(post,"scope") || !same(str(post,"kind"),"need")) return false;
+    const auto* tags=field(post,"tags");
+    const string expected=string("poke.")+device::tag();
+    bool matches=false;
+    if (!cJSON_IsArray(tags)) return false;
+    for (auto* item=tags->child;item;item=item->next) {
+        if (!cJSON_IsString(item)) return false;
+        if (expected==item->valuestring) matches=true;
+    }
+    const char* id=str(post,"id"), *key=str(post,"key"), *w=str(post,"w");
+    const auto now=std::time(nullptr);
+    const int expiry=number(post,"expire_at");
+    Byte publicKey[32],box[32];
+    if (!matches || now<1704067200 || expiry<=now || expiry-now>3600 ||
+        std::strlen(id)!=20 || std::strspn(id,alphabet)!=20 || !address(w) ||
+        same(key,device::key()) || !decode(key,publicKey,sizeof publicKey) ||
+        b64(publicKey,sizeof publicKey)!=key || crypto_sign_ed25519_pk_to_curve25519(box,publicKey)!=0) return false;
+    v={};
+    v.until=expiry;
+    std::memcpy(v.post,id,21);
+    std::memcpy(v.from,key,44);
+    std::memcpy(v.address,w,21);
+    std::memcpy(v.prefix,prefix(publicKey).c_str(),9);
+    display(v.message,sizeof v.message,str(post,"text"));
+    return true;
+}
+bool seenBefore(const char* id) {
+    for (auto& s:seen) if (s.until>std::time(nullptr) && same(s.id,id)) return true;
+    return false;
+}
+void prune() {
+    unsigned kept=0;
+    for (unsigned i=0;i<incoming.count;++i) {
+        const auto& v=incoming.items[i];
+        if (v.until>std::time(nullptr) && !seenBefore(v.post)) incoming.items[kept++]=v;
+    }
+    incoming.count=kept;
+}
+}
+static void pollBoard(Result& out,bool wait) {
+    staged={};
+    out.ok=false;
+    if (!device::unlocked() || cancelled()) return;
+    if (!same(boardKey,device::key())) {
+        resetBoard();
+        std::memcpy(boardKey,device::key(),sizeof boardKey);
+    }
+    stagedAfter=boardAfter;
+    prune();
+    // Do not repeatedly request a page we cannot yet retain.
+    if (incoming.count>=maxPending) { out.ok=true; return; }
+    Response reply;
+    const string find=string("{\"kind\":\"need\",\"tags\":[\"poke.")+device::tag()+
+                      "\"],\"after\":"+std::to_string(boardAfter)+(wait ? ",\"wait\":20}" : "}");
+    if (!request("POST","https://board.aamio.at/find",find.c_str(),reply,wait ? 26500 : 6500)
+        || reply.status!=200) return;
+    auto page=consume(reply);
+    if (cancelled() || !cJSON_IsObject(page.get()) || cJSON_GetObjectItemCaseSensitive(page.get(),"scope")) return;
+    const auto* rows=field(page.get(),"posts");
+    if (!cJSON_IsArray(rows)) return;
+    const auto* next=field(page.get(),"next");
+    if (next) {
+        // A lower watermark can follow a board reset. Rescan from zero
+        // rather than waiting forever on a cursor the board no longer has.
+        if (!cJSON_IsNumber(next) || !(next->valuedouble>=0 && next->valuedouble<=9007199254740991.0)) return;
+        const auto cursor=static_cast<uint64_t>(next->valuedouble);
+        if (double(cursor)!=next->valuedouble) return;
+        stagedAfter=cursor>=boardAfter ? cursor : 0;
+    }
+    for (auto* p=rows->child;p;p=p->next) {
+        if (incoming.count+staged.count>=maxPending) {
+            // Replay this page after the user makes room. Existing items
+            // and dismissed invitations are deduplicated on the next pass.
+            stagedAfter=boardAfter;
+            break;
+        }
+        auto& v=staged.items[staged.count];
+        if (!invite(p,v) || seenBefore(v.post)) continue;
+        bool duplicate=false;
+        for (unsigned j=0;j<staged.count;++j) if (same(staged.items[j].post,v.post)) duplicate=true;
+        for (unsigned j=0;j<incoming.count;++j) if (same(incoming.items[j].post,v.post)) duplicate=true;
+        if (!duplicate) ++staged.count;
+    }
+    out.ok=true;
+}
+void poll(Result& out) { pollBoard(out,false); }
+
+void live(Result& out) {
+    const char* state=pairingState.status();
+    const bool pairingActive=!same(state,"idle") && !same(state,"over") && !same(state,"waiting");
+    const bool read=ready() && device::unlocked() && mail->publicKey==device::key() &&
+                    !pairingActive && !pairPending() && unread()<alertCapacity;
+    // Never wait for both sources in one cycle or open simultaneous TLS sockets.
+    pollBoard(out,!read);
+    if (!read || cancelled()) return;
+    const bool boardOk=out.ok;
+    readPage(out,ReadMode::Background,!staged.count);
+    // A failed board request must not prevent inbox delivery. Conversely a
+    // failed inbox check must not suppress invitations already staged here.
+    sodium_memzero(&out,sizeof out);
+    out.ok=boardOk;
+}
+unsigned takePoll() {
+    prune();
+    unsigned added=0;
+    for (unsigned j=0;j<staged.count && incoming.count<maxPending;++j) {
+        const auto& v=staged.items[j];
+        if (v.until<=std::time(nullptr) || seenBefore(v.post)) continue;
+        bool duplicate=false;
+        for (unsigned i=0;i<incoming.count;++i) if (same(incoming.items[i].post,v.post)) duplicate=true;
+        if (!duplicate) { incoming.items[incoming.count++]=v; ++added; }
+    }
+    boardAfter=stagedAfter;
+    staged={};
+    return added;
+}
+unsigned invitations(const char* from) {
+    prune();
+    if (!from) return incoming.count;
+    unsigned count=0;
+    for (unsigned i=0;i<incoming.count;++i) count+=same(from,incoming.items[i].from);
+    return count;
+}
+bool pending(Invite& out) { return invitation(0,out); }
+bool invitation(unsigned index,Invite& out) {
+    prune();
+    if (index>=incoming.count) return false;
+    out=incoming.items[index];
+    return true;
+}
+void dismiss(const char* id) {
+    for (unsigned i=0;i<incoming.count;++i) if (same(incoming.items[i].post,id)) {
+        auto& record=seen[rotateSeen++%16];
+        record.until=incoming.items[i].until;
+        std::memcpy(record.id,incoming.items[i].post,21);
+        break;
+    }
+    prune();
+}
+void answer(const char* id,Result& out) {
+    Invite v{},live{};
+    unsigned index=0;
+    while (invitation(index,v) && !same(v.post,id)) ++index;
+    if (!device::unlocked() || index>=incoming.count || !same(v.post,id)) {
+        fail(out,"Poke expired","Check for new invitations."); return;
+    }
+    const auto* state=pairingState.status();
+    if (!same(state,"idle") && !same(state,"over") && !same(state,"waiting")) {
+        fail(out,"Pairing in progress","Finish or refuse the current pairing first."); return;
+    }
+    if (!ready()) {
+        open(out);
+        if (!out.ok) return;
+        out={};
+    }
+    Response reply;
+    if (mail->publicKey!=device::key() ||
+        !request("GET",(boardHost+string(v.post)).c_str(),nullptr,reply) || reply.status!=200) {
+        fail(out,"Poke unavailable","Could not recheck this invitation. Nothing sent."); return;
+    }
+    auto post=consume(reply);
+    if (!invite(post.get(),live) || !same(live.post,v.post) || !same(live.from,v.from) ||
+        !same(live.address,v.address) || live.until!=v.until || cancelled()) {
+        fail(out,"Changed or expired","Nothing sent. Check the invitation again."); return;
+    }
+    const string route=string(v.address)+" "+v.from;
+    deliver(route.c_str(),"Hello from Cardputer ADV.",out,v.post,nullptr);
+    if (!out.ok && !same(out.detail,"Send uncertain")) return;
+    dismiss(v.post);
+    if (!out.ok) return;
+    resetPair();
+    const auto left=std::chrono::duration_cast<std::chrono::seconds>(mail->expiry-Clock::now()).count();
+    if (left>0 && pairingState.start(v.post,device::key(),v.from,static_cast<unsigned>(left))) {
+        pairedRoute=route;
+        pairedPost=v.post;
+    }
+    display(out.text,sizeof out.text,"Sealed hello accepted. Check Messages for a reply or PC pairing request.");
+}
+const char* pairing() { return pairingState.status(); }
+const char* digits() { return pairingState.digits(); }
+const char* pairingPeer() { return pairedRoute.size()==64 ? pairedRoute.c_str()+21 : ""; }
+void pairStep(const char* action,const char* code,Result& out) {
+    if (!device::unlocked() || pairedRoute.size()!=64 || !action) {
+        fail(out,"No pairing","Answer a poke first."); return;
+    }
+    if (pairingState.agreed()) { pairResult(out); return; }
+    if (!ready() || mail->publicKey!=device::key()) { closed(out); return; }
+    if (same(action,"yes") && !device::known(pairingPeer()) && device::count()>=device::maximum) {
+        fail(out,"Contacts full","Remove a contact first."); return;
+    }
+    const auto packet=pairingState.prepare(action,code);
+    if (packet.empty()) {
+        fail(out,"Check pairing","Check the six digits on the PC and the current step. Nothing sent."); return;
+    }
+    deliver(pairedRoute.c_str(),"Aamio pairing step.",out,nullptr,packet.c_str());
+    pairingState.sent(out.ok);
+    if (!out.ok) return;
+    if (same(action,"no")) {
+        display(out.detail,sizeof out.detail,"Refused");
+        display(out.text,sizeof out.text,"Pairing ended. No contact saved.");
+        return;
+    }
+    pairResult(out);
 }
 
 bool contactPacket(uint8_t* data) {
     if (!data || !ready()) return false;
     const auto now = std::time(nullptr);
     const auto left = std::chrono::duration_cast<std::chrono::seconds>(mail->expiry - Clock::now()).count();
-    if (now < 1704067200 || left <= 0 || now > UINT32_MAX - 600) return false;
-    uint32_t until = static_cast<uint32_t>(now + std::min<int64_t>(600, left));
+    const int64_t validFor=std::min<int64_t>(left,mail->utcExpiry-now);
+    if (now < 1704067200 || validFor <= 0 || now > UINT32_MAX - 600) return false;
+    uint32_t until = static_cast<uint32_t>(now + std::min<int64_t>(600, validFor));
     std::memcpy(data, "CZ01", 4);
     for (int i = 0; i < 4; ++i) data[4+i] = Byte(until >> (24-8*i));
     std::memcpy(data+8, mail->inbox.data(), 20);
@@ -894,7 +1348,7 @@ bool parsePacket(const uint8_t* data, size_t n, char* out) {
     string value(reinterpret_cast<const char*>(data+8), 20);
     if (!address(value.c_str())) return false;
     value += " " + b64(data+28, 32);
-    if (self(value.c_str())) return false;
+    if (self(value.c_str()) || (device::unlocked() && same(device::key(),value.c_str()+21))) return false;
     string input = contactInput(data);
     if (crypto_sign_verify_detached(data+60, reinterpret_cast<const Byte*>(input.data()),
                                    input.size(), data+28) != 0) return false;

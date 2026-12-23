@@ -7,7 +7,7 @@ The [MIT license](LICENSE) applies to the aamio sources and integration scripts 
 - `app_aamio/` contains the ADV menu and its adapters. The launcher icon in `icons.h` is the aamio icon. The IR sender uses `cast.cpp`, `cast.h` and `wire.h`.
 - `app_aamio/engine/` contains the Carry and Earshot code used by this build, including the segmented decoder buffers. Earshot is a port of the aamio Python audio codec, copyright (c) 2026 AI SENSE AS, MIT. The [license text](LICENSE) covers that code.
 - `app_aamio/engine/test_vectors.h` supplies fixed, public protocol self-test data. These values are synthetic. Never use a test key for a real identity.
-- `sources.sha256` hashes the 36 app source files using LF line endings. The staging script restores the original pilot line endings for `carry.cpp`.
+- `sources.sha256` hashes the 40 app source files using LF line endings. The staging script restores the original pilot line endings for `carry.cpp`.
 
 ## Upstream checkout
 
@@ -23,6 +23,10 @@ The [MIT license](LICENSE) applies to the aamio sources and integration scripts 
 
 The [ESP-IDF component lock](dependencies.lock) records ESP-IDF 5.4.2, esp-now 2.5.2, esp_tinyusb 1.7.6~1, tinyusb 0.18.0~4, cmake_utilities 0.5.3, libsodium 1.0.22~1 and RadioLib 7.2.1. ESP-IDF resolves these packages from the Espressif component registry.
 
-## Distribution
+## Keyboard and distribution
 
-The upstream ADV-V0.3 checkout used here has no repository-wide license file at its root. Its [acknowledgments](https://github.com/m5stack/M5Cardputer-UserDemo/blob/ADV-V0.3/README.md#acknowledgments) list additional third-party resources. Confirm redistribution permissions for the upstream firmware and assets and satisfy the dependency license and notice requirements before sharing a combined image.
+The original ADV-V0.3 tag is unchanged. M5Stack [confirmed its MIT grant for ADV-V0.3](https://github.com/m5stack/M5Cardputer-UserDemo/issues/49#issuecomment-7899950236) and [documented it here](https://github.com/m5stack/M5Cardputer-UserDemo/blob/008b7bd6fd45bbb576e223602b0324cf3c701c1d/README.md#license). This covers M5Stack’s own contributions and artwork. Third-party terms remain in effect. AI SENSE AS publishes this modification independently.
+
+The [replacement keyboard header](keymap-compat.h) retains the 2019 Ha Thach MIT notice. It uses 57 keyboard usage IDs and three modifier masks from TinyUSB 0.18.0~4. The original factory keyboard header is replaced before compilation. Use a fresh tree to avoid stale objects.
+
+The separately packaged `aamio-cardputer-adv-02d-r11-rebuild.zip` provides the staged firmware sources, license texts and instructions for rebuilding with your own changes. The kit includes TinyGPS++ by Mikal Hart, licensed under LGPL-2.1-or-later. For a combined firmware distribution, keep the notices and access to the matching materials with the exact version. The automatic repository source ZIP contains only this integration layer.

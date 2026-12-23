@@ -51,8 +51,19 @@ uint8_t local[6];
 bool printable(const uint8_t* data, size_t size)
 {
     if (size == 0 || size > maxText) return false;
-    for (size_t i = 0; i < size; ++i) {
-        if (data[i] < 32 || data[i] > 126) return false;
+    // The frame length is in bytes. Accept printable ASCII and exactly the
+    // six Norwegian letters supported by the display in canonical UTF-8.
+    for (size_t i = 0; i < size;) {
+        const uint8_t ch = data[i++];
+        if (ch >= 32 && ch <= 126) continue;
+        if (ch != 0xc3 || i == size) return false;
+        switch (data[i++]) {
+            case 0x85: case 0x86: case 0x98:  // Å Æ Ø
+            case 0xa5: case 0xa6: case 0xb8:  // å æ ø
+                break;
+            default:
+                return false;
+        }
     }
     return true;
 }
